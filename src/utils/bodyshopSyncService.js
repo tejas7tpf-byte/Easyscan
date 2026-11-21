@@ -1,7 +1,7 @@
 import { supabase, isReceiveDateCompleted } from './supabaseClient';
 
 export const normalizeLocationName = (loc) => {
-  if (!loc) return 'Vastral';
+  if (!loc) return '';
   const str = String(loc).trim();
   const lower = str.toLowerCase();
   if (lower.includes('vastral')) return 'Vastral';
@@ -38,7 +38,9 @@ export const fetchBodyshopLiveData = async (locationName = 'Vastral') => {
     throw new Error('Supabase client is not configured.');
   }
 
-  const normTarget = (locationName || 'Vastral').toLowerCase().replace('store', '').trim();
+  const targetLoc = normalizeLocationName(locationName) || 'Vastral';
+  const normTarget = targetLoc.toLowerCase().replace('store', '').trim();
+  const isAll = normTarget === 'all' || normTarget === 'main' || normTarget === 'master';
 
   try {
     // 1. Fetch Extranet Dispatches globally to guarantee zero query failure
@@ -51,7 +53,7 @@ export const fetchBodyshopLiveData = async (locationName = 'Vastral') => {
     if (dsRes.error) throw new Error('dispatch_status fetch error: ' + dsRes.error.message);
 
     const filterByLoc = (r) => {
-      if (!normTarget || normTarget === 'all' || normTarget === 'main') return true;
+      if (isAll) return true;
       const l = String(r.location || '').toLowerCase();
       return l.includes(normTarget) || normTarget.includes(l);
     };
@@ -88,24 +90,61 @@ export const fetchBodyshopLiveData = async (locationName = 'Vastral') => {
 
     const pmMap = new Map();
     pmData.forEach(row => {
-      const pn = cleanPartNo(row.part_num);
-      const bin = String(row.bin_location || '').trim();
+      const pn = cleanPartNo(row.part_num || row.part_number);
+      if (!pn) return;
+
+      const rowLoc = normalizeLocationName(row.location);
+      // Strictly check if this row belongs to the target location
+      const isTargetLoc = isAll ? true : (rowLoc === targetLoc);
+
+      const rawBin = String(row.bin_location || '').trim();
+      const isValidBin = rawBin && 
+        rawBin.toUpperCase() !== 'NA' && 
+        rawBin.toUpperCase() !== 'N/A' && 
+        rawBin !== '-' && 
+        rawBin.toUpperCase() !== 'NOBIN' &&
+        rawBin.toLowerCase() !== 'null' &&
+        rawBin.toLowerCase() !== 'undefined';
+      const cleanBin = isValidBin ? rawBin : 'N/A';
+
       const desc = String(row.part_desc || row.description || row.part_name || '').trim();
-      if (pn) {
-        if (!pmMap.has(pn) || (bin && bin !== 'NA' && bin !== '-' && bin !== 'NOBIN')) {
-          pmMap.set(pn, {
-            bin: bin && bin !== '-' ? bin : 'N/A',
-            desc: desc || ''
-          });
+
+      if (!pmMap.has(pn)) {
+        pmMap.set(pn, { bin: 'N/A', desc: '' });
+      }
+      const entry = pmMap.get(pn);
+
+      // Description fallback: any location's description can populate if not already set
+      if (!entry.desc && desc) {
+        entry.desc = desc;
+      }
+
+      // STRICT BIN ISOLATION:
+      // Bin location is accepted ONLY from the target store location.
+      // Under no circumstance will another store's bin be used.
+      if (isTargetLoc) {
+        if (desc) entry.desc = desc; // Target store's own description takes priority
+        if (cleanBin !== 'N/A') {
+          entry.bin = cleanBin;
         }
       }
     });
 
     const getPartMasterInfo = (cleanPn) => {
-      if (pmMap.has(cleanPn)) return pmMap.get(cleanPn);
-      const basePn = getBasePartNo(cleanPn);
-      if (basePn && pmMap.has(basePn)) return pmMap.get(basePn);
-      return null;
+      const exact = pmMap.get(cleanPn);
+      const base = getBasePartNo(cleanPn);
+      const baseEntry = (base && base !== cleanPn) ? pmMap.get(base) : null;
+
+      const desc = exact?.desc || baseEntry?.desc || '';
+
+      let bin = 'N/A';
+      if (exact?.bin && exact.bin !== 'N/A') {
+        bin = exact.bin;
+      } else if (baseEntry?.bin && baseEntry.bin !== 'N/A') {
+        bin = baseEntry.bin;
+      }
+
+      return { bin, desc };
     };
 
     // 3. Fetch Jobcards for Urgent Vehicle tracking (unreceived PNA parts)
@@ -201,7 +240,7 @@ export const fetchBodyshopLiveData = async (locationName = 'Vastral') => {
         truckNo: String(dsRow.truck_no || '').trim(),
         gatePass: String(dsRow.gate_pass_no || dsRow.gate_pass || '').trim(),
         transporter: String(dsRow.transporter || '').trim(),
-        location: String(dsRow.location || locationName).trim(),
+        location: String(dsRow.location || targetLoc).trim(),
         totalBoxes: boxSet.size,
         boxes: Array.from(boxSet),
         totalParts: shipmentParts.reduce((acc, p) => acc + p.qty, 0)
