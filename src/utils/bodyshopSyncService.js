@@ -15,15 +15,32 @@ export const normalizeLocationName = (loc) => {
   return str.charAt(0).toUpperCase() + str.slice(1);
 };
 
-const cleanPartNo = (str) => String(str || '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
+export const cleanPartNo = (str) => String(str || '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
 
-const getBasePartNo = (cleanPn) => {
-  if (!cleanPn || cleanPn.length < 8) return cleanPn;
-  const withoutHyphen = cleanPn.split('-')[0];
-  if (withoutHyphen.length >= 10 && withoutHyphen.length <= 15) {
-    return withoutHyphen;
+export const addPnVariants = (set, rawStr) => {
+  if (!rawStr) return;
+  const raw = String(rawStr).trim().toUpperCase();
+  if (!raw) return;
+  set.add(raw);
+
+  const clean = cleanPartNo(raw);
+  if (clean) set.add(clean);
+
+  // If part number contains hyphen with base length >= 8 (e.g. 82801M66L01-5PK)
+  if (raw.includes('-')) {
+    const parts = raw.split('-');
+    if (parts[0].length >= 8) {
+      set.add(parts[0].trim());
+      const cleanBase = cleanPartNo(parts[0]);
+      if (cleanBase) set.add(cleanBase);
+    }
   }
-  return cleanPn;
+
+  // If clean string has Maruti 3-char color suffix attached (total length 13 or 14)
+  if (clean.length === 13 || clean.length === 14) {
+    const baseWithoutColor = clean.slice(0, clean.length - 3);
+    set.add(baseWithoutColor);
+  }
 };
 
 /**
@@ -61,15 +78,10 @@ export const fetchBodyshopLiveData = async (locationName = 'Vastral') => {
     const rawDispatchDetails = (ddRes.data || []).filter(filterByLoc);
     const rawDispatchStatus = (dsRes.data || []).filter(filterByLoc);
 
-    // Extract unique clean part numbers to target in part_master
+    // Extract all candidate part number variations (exact with hyphens, clean, base without color codes)
     const uniquePnSet = new Set();
     rawDispatchDetails.forEach(row => {
-      const pn = cleanPartNo(row.part_number || row.part_num);
-      if (pn) {
-        uniquePnSet.add(pn);
-        const basePn = getBasePartNo(pn);
-        if (basePn) uniquePnSet.add(basePn);
-      }
+      addPnVariants(uniquePnSet, row.part_number || row.part_num);
     });
 
     const targetPartNumbers = Array.from(uniquePnSet);
@@ -89,59 +101,97 @@ export const fetchBodyshopLiveData = async (locationName = 'Vastral') => {
     }
 
     const pmMap = new Map();
-    pmData.forEach(row => {
-      const pn = cleanPartNo(row.part_num || row.part_number);
-      if (!pn) return;
 
-      const rowLoc = normalizeLocationName(row.location);
-      // Strictly check if this row belongs to the target location
-      const isTargetLoc = isAll ? true : (rowLoc === targetLoc);
-
-      const rawBin = String(row.bin_location || '').trim();
-      const isValidBin = rawBin && 
-        rawBin.toUpperCase() !== 'NA' && 
-        rawBin.toUpperCase() !== 'N/A' && 
-        rawBin !== '-' && 
-        rawBin.toUpperCase() !== 'NOBIN' &&
-        rawBin.toLowerCase() !== 'null' &&
-        rawBin.toLowerCase() !== 'undefined';
-      const cleanBin = isValidBin ? rawBin : 'N/A';
-
-      const desc = String(row.part_desc || row.description || row.part_name || '').trim();
-
-      if (!pmMap.has(pn)) {
-        pmMap.set(pn, { bin: 'N/A', desc: '' });
+    const setPmEntry = (key, rowLoc, rawBin, desc) => {
+      if (!key) return;
+      const normalizedKey = String(key).trim().toUpperCase();
+      if (!pmMap.has(normalizedKey)) {
+        pmMap.set(normalizedKey, { bin: 'N/A', desc: '' });
       }
-      const entry = pmMap.get(pn);
+      const entry = pmMap.get(normalizedKey);
 
-      // Description fallback: any location's description can populate if not already set
+      // Description fallback from any location if not set yet
       if (!entry.desc && desc) {
         entry.desc = desc;
       }
 
       // STRICT BIN ISOLATION:
-      // Bin location is accepted ONLY from the target store location.
-      // Under no circumstance will another store's bin be used.
+      // Bin is ONLY accepted from the user's target store location.
+      // Under no circumstance will another store's bin be accepted.
+      const isTargetLoc = isAll ? true : (rowLoc === targetLoc);
       if (isTargetLoc) {
-        if (desc) entry.desc = desc; // Target store's own description takes priority
-        if (cleanBin !== 'N/A') {
-          entry.bin = cleanBin;
+        if (desc) entry.desc = desc; // Target store description takes priority
+        const isValidBin = rawBin && 
+          rawBin.toUpperCase() !== 'NA' && 
+          rawBin.toUpperCase() !== 'N/A' && 
+          rawBin !== '-' && 
+          rawBin.toUpperCase() !== 'NOBIN' &&
+          rawBin.toLowerCase() !== 'null' &&
+          rawBin.toLowerCase() !== 'undefined';
+        if (isValidBin) {
+          entry.bin = rawBin;
         }
+      }
+    };
+
+    pmData.forEach(row => {
+      const rawPn = String(row.part_num || row.part_number || '').trim().toUpperCase();
+      if (!rawPn) return;
+      const cleanPn = cleanPartNo(rawPn);
+      const rowLoc = normalizeLocationName(row.location);
+      const rawBin = String(row.bin_location || '').trim();
+      const desc = String(row.part_desc || row.description || row.part_name || '').trim();
+
+      // Index by raw (e.g. 82801M66L01-5PK) and clean (e.g. 82801M66L015PK)
+      setPmEntry(rawPn, rowLoc, rawBin, desc);
+      setPmEntry(cleanPn, rowLoc, rawBin, desc);
+
+      // If part has hyphen with base length >= 8
+      if (rawPn.includes('-')) {
+        const parts = rawPn.split('-');
+        if (parts[0].length >= 8) {
+          setPmEntry(parts[0].trim(), rowLoc, rawBin, desc);
+          setPmEntry(cleanPartNo(parts[0]), rowLoc, rawBin, desc);
+        }
+      }
+
+      // If clean string has 3-char color suffix
+      if (cleanPn.length === 13 || cleanPn.length === 14) {
+        const baseWithoutColor = cleanPn.slice(0, cleanPn.length - 3);
+        setPmEntry(baseWithoutColor, rowLoc, rawBin, desc);
       }
     });
 
-    const getPartMasterInfo = (cleanPn) => {
-      const exact = pmMap.get(cleanPn);
-      const base = getBasePartNo(cleanPn);
-      const baseEntry = (base && base !== cleanPn) ? pmMap.get(base) : null;
+    const getPartMasterInfo = (rawStr) => {
+      if (!rawStr) return { bin: 'N/A', desc: '' };
+      const raw = String(rawStr).trim().toUpperCase();
+      const clean = cleanPartNo(raw);
 
-      const desc = exact?.desc || baseEntry?.desc || '';
+      const candidates = [raw, clean];
+
+      if (raw.includes('-')) {
+        const parts = raw.split('-');
+        if (parts[0].length >= 8) {
+          candidates.push(parts[0].trim());
+          candidates.push(cleanPartNo(parts[0]));
+        }
+      }
+
+      if (clean.length === 13 || clean.length === 14) {
+        candidates.push(clean.slice(0, clean.length - 3));
+      }
 
       let bin = 'N/A';
-      if (exact?.bin && exact.bin !== 'N/A') {
-        bin = exact.bin;
-      } else if (baseEntry?.bin && baseEntry.bin !== 'N/A') {
-        bin = baseEntry.bin;
+      let desc = '';
+
+      for (const k of candidates) {
+        const entry = pmMap.get(k);
+        if (entry) {
+          if (!desc && entry.desc) desc = entry.desc;
+          if (bin === 'N/A' && entry.bin && entry.bin !== 'N/A') {
+            bin = entry.bin;
+          }
+        }
       }
 
       return { bin, desc };
@@ -165,41 +215,78 @@ export const fetchBodyshopLiveData = async (locationName = 'Vastral') => {
         return;
       }
 
-      const pn = cleanPartNo(row.part_number);
+      const rawPn = String(row.part_number || '').trim().toUpperCase();
+      const cleanPn = cleanPartNo(rawPn);
       const vehNo = String(row.vehicle_no || '').trim();
       const model = String(row.model || '').trim();
       const qty = String(row.total_demand || 1);
 
-      if (pn && vehNo) {
-        if (!urgentMap.has(pn)) urgentMap.set(pn, []);
-        const existing = urgentMap.get(pn);
-        const isDuplicate = existing.some(item => item.vehicleNo === vehNo && item.model === model);
-        if (!isDuplicate) {
-          existing.push({ vehicleNo: vehNo, model, qty });
+      if (rawPn && vehNo) {
+        const addUrgent = (k) => {
+          if (!k) return;
+          if (!urgentMap.has(k)) urgentMap.set(k, []);
+          const existing = urgentMap.get(k);
+          const isDuplicate = existing.some(item => item.vehicleNo === vehNo && item.model === model);
+          if (!isDuplicate) {
+            existing.push({ vehicleNo: vehNo, model, qty });
+          }
+        };
+
+        addUrgent(rawPn);
+        addUrgent(cleanPn);
+        if (rawPn.includes('-')) {
+          const parts = rawPn.split('-');
+          if (parts[0].length >= 8) {
+            addUrgent(parts[0].trim());
+            addUrgent(cleanPartNo(parts[0]));
+          }
+        }
+        if (cleanPn.length === 13 || cleanPn.length === 14) {
+          addUrgent(cleanPn.slice(0, cleanPn.length - 3));
         }
       }
     });
 
     // 4. Enrich parts list from dispatch_detail
     const enrichedParts = rawDispatchDetails.map(row => {
-      const pn = String(row.part_number || row.part_num || '').trim().toUpperCase();
-      const cleanPn = cleanPartNo(pn);
+      const rawPn = String(row.part_number || row.part_num || '').trim().toUpperCase();
+      const cleanPn = cleanPartNo(rawPn);
       const invNo = String(row.invoice_no || '').trim();
-      if (!pn || !invNo) return null;
+      if (!rawPn || !invNo) return null;
 
       const containerNo = String(row.container_no || row.box_no || '').trim();
       const shipLPNo = String(row.ship_lp_no || '').trim();
       const qty = Number(row.dispatch_qty || row.qty || 0);
 
-      const pmInfo = getPartMasterInfo(cleanPn);
+      const pmInfo = getPartMasterInfo(rawPn);
       const desc = pmInfo?.desc || String(row.part_desc || row.description || row.part_name || 'N/A').trim();
       const bin = pmInfo?.bin || 'N/A';
 
-      const isUrgent = urgentMap.has(cleanPn) || (getBasePartNo(cleanPn) && urgentMap.has(getBasePartNo(cleanPn)));
-      const urgentDetails = urgentMap.get(cleanPn) || urgentMap.get(getBasePartNo(cleanPn)) || [];
+      // Check urgent candidates
+      const urgentCandidates = [rawPn, cleanPn];
+      if (rawPn.includes('-')) {
+        const parts = rawPn.split('-');
+        if (parts[0].length >= 8) {
+          urgentCandidates.push(parts[0].trim());
+          urgentCandidates.push(cleanPartNo(parts[0]));
+        }
+      }
+      if (cleanPn.length === 13 || cleanPn.length === 14) {
+        urgentCandidates.push(cleanPn.slice(0, cleanPn.length - 3));
+      }
+
+      let isUrgent = false;
+      let urgentDetails = [];
+      for (const k of urgentCandidates) {
+        if (urgentMap.has(k)) {
+          isUrgent = true;
+          urgentDetails = urgentMap.get(k);
+          break;
+        }
+      }
 
       return {
-        partNumber: pn,
+        partNumber: rawPn,
         description: desc,
         invoiceNumber: invNo,
         containerNo: containerNo,
