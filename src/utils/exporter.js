@@ -213,3 +213,69 @@ export const exportMasterDataExcel = async (rawData) => {
   }
 };
 
+/**
+ * Exports all parts inside pending boxes to an Excel spreadsheet
+ */
+export const exportPendingBoxesPartsToExcel = async (pendingParts = [], locationName = 'Vastral') => {
+  try {
+    const workbook = new ExcelJS.Workbook();
+    const worksheet = workbook.addWorksheet('Pending Box Parts');
+
+    worksheet.columns = [
+      { header: 'Sr No', key: 'sr', width: 8 },
+      { header: 'Part Number', key: 'partNo', width: 22 },
+      { header: 'Description', key: 'description', width: 34 },
+      { header: 'Qty', key: 'qty', width: 10 },
+      { header: 'Bin Location', key: 'bin', width: 16 },
+      { header: 'Box / Carton ID', key: 'carton', width: 22 },
+      { header: 'Invoice No', key: 'invoice', width: 18 },
+      { header: 'Gate Pass', key: 'gatePass', width: 16 },
+      { header: 'Urgent Vehicle Info', key: 'urgent', width: 32 }
+    ];
+
+    worksheet.getRow(1).font = { bold: true, color: { argb: 'FFFFFFFF' } };
+    worksheet.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF007AFF' } };
+    worksheet.getRow(1).alignment = { vertical: 'middle', horizontal: 'center' };
+
+    pendingParts.forEach((p, idx) => {
+      const boxId = String(p.containerNo || p.shipLPNo || 'N/A').trim();
+      const urgentStr = (p.urgentDetails || []).map(v => `${v.vehicleNo} (${v.model})`).join(', ');
+
+      const row = worksheet.addRow({
+        sr: idx + 1,
+        partNo: p.partNumber,
+        description: p.description || '',
+        qty: p.qty || 0,
+        bin: p.binLocation || 'N/A',
+        carton: boxId,
+        invoice: p.invoiceNumber || '',
+        gatePass: p.gatePass || '',
+        urgent: urgentStr || (p.isUrgent ? 'URGENT' : '-')
+      });
+
+      if (p.binLocation && p.binLocation !== 'N/A') {
+        row.getCell('bin').font = { color: { argb: 'FF248A3D' }, bold: true };
+      }
+      if (p.isUrgent) {
+        row.getCell('urgent').font = { color: { argb: 'FFFF3B30' }, bold: true };
+      }
+    });
+
+    const buffer = await workbook.xlsx.writeBuffer();
+    const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+    const dateStr = new Date().toISOString().slice(0, 10);
+    const fileName = `EasyScan_Pending_Box_Parts_${locationName}_${dateStr}.xlsx`;
+
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(link.href);
+  } catch (error) {
+    alert("Export Pending Parts Error: " + error.message);
+  }
+};
+
+

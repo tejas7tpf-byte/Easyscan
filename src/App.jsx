@@ -6,7 +6,7 @@ import Analyse from './components/Analyse';
 import Profile from './components/Profile';
 import Login from './components/Login';
 import { parseExcelFile, processDataSources, parseMasterBackupExcel, parseExtranetWorkbook } from './utils/dataParser';
-import { exportToExcel, exportToPDF } from './utils/exporter';
+import { exportToExcel, exportToPDF, exportPendingBoxesPartsToExcel } from './utils/exporter';
 import { fetchLocationData, uploadLocationData, saveSupabaseScan, removeSupabaseScan, updateSupabaseSelectedInvoices } from './utils/supabaseService';
 import { playSuccessSound, playErrorSound } from './utils/soundPlayer';
 import { 
@@ -86,6 +86,8 @@ const App = () => {
   const [isProcessing, setIsProcessing] = useState(false);
   const [lastUpdate, setLastUpdate] = useState(null);
   const [infoBox, setInfoBox] = useState(null);
+  const [showPendingPartsModal, setShowPendingPartsModal] = useState(false);
+  const [pendingPartsModalSearch, setPendingPartsModalSearch] = useState('');
   const [isCameraOpen, setIsCameraOpen] = useState(false);
   const [autoConfirmParts, setAutoConfirmParts] = useState(() => {
     return localStorage.getItem('easyscan_autoconfirm_parts') === 'true';
@@ -274,20 +276,7 @@ const App = () => {
 
       const savedSelected = localStorage.getItem(`easyscan_selected_v29${locSuffix}`);
       const initialSelected = savedSelected ? JSON.parse(savedSelected) || [] : [];
-      if (initialSelected.length > 0) {
-        setSelectedInvoices(initialSelected);
-      } else if (savedData) {
-        const parsed = JSON.parse(savedData);
-        if (parsed && Array.isArray(parsed.shipments) && parsed.shipments.length > 0) {
-          const allInvoices = parsed.shipments.map(s => s.invoiceNo);
-          setSelectedInvoices(allInvoices);
-          localStorage.setItem(`easyscan_selected_v29${locSuffix}`, JSON.stringify(allInvoices));
-        } else {
-          setSelectedInvoices([]);
-        }
-      } else {
-        setSelectedInvoices([]);
-      }
+      setSelectedInvoices(initialSelected);
 
       const savedBoxes = localStorage.getItem(`easyscan_boxes_v29${locSuffix}`);
       if (savedBoxes) {
@@ -548,15 +537,15 @@ const App = () => {
       const { fetchBodyshopLiveData } = await import('./utils/bodyshopSyncService');
       const result = await fetchBodyshopLiveData(locationName);
       
-      const allInvoices = (result.shipments || []).map(s => s.invoiceNo);
       setData({ shipments: result.shipments, parts: result.parts });
-      setSelectedInvoices(allInvoices);
+      setSelectedInvoices([]);
       
       const locSuffix = `_${currentLocation}`;
       localStorage.setItem(`easyscan_data_v29${locSuffix}`, JSON.stringify({ shipments: result.shipments, parts: result.parts }));
-      localStorage.setItem(`easyscan_selected_v29${locSuffix}`, JSON.stringify(allInvoices));
+      localStorage.setItem(`easyscan_selected_v29${locSuffix}`, JSON.stringify([]));
       
       await uploadLocationData(currentLocation, result.shipments, result.parts);
+      await updateSupabaseSelectedInvoices(currentLocation, []);
       
       const now = new Date().toLocaleString();
       setLastUpdate(now);
@@ -824,6 +813,31 @@ const App = () => {
     });
   }, [auditMode, pendingPartsToAudit, searchQuery, scannedParts]);
 
+  const allPendingBoxParts = useMemo(() => {
+    if (allPendingBoxes.length === 0) return [];
+    const pendingBoxSet = new Set(allPendingBoxes.map(b => String(b || '').trim().toUpperCase()));
+    return safeParts.filter(p => {
+      if (!selectedInvoices.includes(p.invoiceNumber)) return false;
+      const b = getBoxId(p).toUpperCase();
+      return pendingBoxSet.has(b);
+    });
+  }, [allPendingBoxes, safeParts, selectedInvoices]);
+
+  const filteredPendingBoxParts = useMemo(() => {
+    const q = pendingPartsModalSearch.trim().toUpperCase();
+    if (!q) return allPendingBoxParts;
+    return allPendingBoxParts.filter(p => {
+      const boxId = getBoxId(p).toUpperCase();
+      const urgentText = (p.urgentDetails || []).map(v => `${v.vehicleNo} ${v.model}`).join(' ').toUpperCase();
+      return String(p.partNumber || '').toUpperCase().includes(q) ||
+             String(p.description || '').toUpperCase().includes(q) ||
+             String(p.binLocation || '').toUpperCase().includes(q) ||
+             String(p.invoiceNumber || '').toUpperCase().includes(q) ||
+             boxId.includes(q) ||
+             urgentText.includes(q);
+    });
+  }, [allPendingBoxParts, pendingPartsModalSearch]);
+
   if (!currentUser) {
     return <Login onLogin={handleLogin} />;
   }
@@ -1089,6 +1103,225 @@ const App = () => {
             </div>
           )}
 
+          {showPendingPartsModal && (
+            <div 
+              className="animate-fade-in" 
+              style={{ 
+                position: 'fixed', 
+                inset: 0, 
+                zIndex: 999999, 
+                backgroundColor: 'rgba(0,0,0,0.85)', 
+                backdropFilter: 'blur(10px)', 
+                display: 'flex', 
+                alignItems: 'center', 
+                justifyContent: 'center', 
+                padding: '16px' 
+              }}
+              onClick={() => setShowPendingPartsModal(false)}
+            >
+              <div 
+                className="card" 
+                style={{ 
+                  width: '100%', 
+                  maxWidth: '1050px', 
+                  maxHeight: '92vh', 
+                  display: 'flex', 
+                  flexDirection: 'column', 
+                  backgroundColor: 'var(--bg-surface)', 
+                  border: '2px solid var(--primary)', 
+                  boxShadow: '0 25px 60px rgba(0,0,0,0.6)', 
+                  borderRadius: '12px', 
+                  overflow: 'hidden' 
+                }}
+                onClick={(e) => e.stopPropagation()}
+              >
+                {/* Modal Header */}
+                <div style={{ padding: '14px 20px', backgroundColor: 'rgba(0,122,255,0.1)', borderBottom: '1px solid var(--border-color)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                    <div style={{ backgroundColor: 'var(--primary)', color: '#fff', padding: '8px', borderRadius: '8px', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                      <FileSpreadsheet size={20} />
+                    </div>
+                    <div>
+                      <div style={{ fontWeight: 900, fontSize: '15px', color: 'var(--text-primary)', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                        PENDING BOXES — PART-WISE AUDIT LIST
+                        <span style={{ fontSize: '10px', fontWeight: 800, backgroundColor: 'rgba(0,122,255,0.18)', color: 'var(--primary)', padding: '2px 8px', borderRadius: '12px' }}>
+                          Excel View
+                        </span>
+                      </div>
+                      <div style={{ fontSize: '11px', color: 'var(--text-secondary)', marginTop: '2px' }}>
+                        Showing {filteredPendingBoxParts.length} parts across {allPendingBoxes.length} pending boxes ({currentLocation?.toUpperCase() || 'STORE'})
+                      </div>
+                    </div>
+                  </div>
+                  
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                    <button
+                      type="button"
+                      onClick={() => exportPendingBoxesPartsToExcel(filteredPendingBoxParts, currentLocation)}
+                      className="btn btn-primary btn-xs"
+                      style={{ display: 'flex', alignItems: 'center', gap: '6px', padding: '6px 12px', fontSize: '12px', fontWeight: 800 }}
+                      title="Download as Excel (.xlsx)"
+                    >
+                      <Download size={14} /> Export Excel
+                    </button>
+                    <button 
+                      onClick={() => setShowPendingPartsModal(false)}
+                      style={{ background: 'none', border: 'none', color: 'var(--text-secondary)', cursor: 'pointer', padding: '4px', borderRadius: '4px' }}
+                    >
+                      <X size={20} />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Search & Stats Bar */}
+                <div style={{ padding: '12px 20px', backgroundColor: 'var(--bg-card)', borderBottom: '1px solid var(--border-color)', display: 'flex', gap: '12px', alignItems: 'center', flexWrap: 'wrap' }}>
+                  <div style={{ position: 'relative', flex: 1, minWidth: '220px' }}>
+                    <Search size={15} color="var(--text-tertiary)" style={{ position: 'absolute', left: '10px', top: '50%', transform: 'translateY(-50%)' }} />
+                    <input
+                      type="text"
+                      placeholder="Search Part Number, Description, Box ID, Bin Location, Invoice..."
+                      value={pendingPartsModalSearch}
+                      onChange={(e) => setPendingPartsModalSearch(e.target.value)}
+                      style={{
+                        width: '100%',
+                        padding: '8px 12px 8px 32px',
+                        borderRadius: '6px',
+                        border: '1px solid var(--border-color)',
+                        backgroundColor: 'var(--bg-surface)',
+                        color: 'var(--text-primary)',
+                        fontSize: '12px',
+                        outline: 'none'
+                      }}
+                    />
+                    {pendingPartsModalSearch && (
+                      <button
+                        onClick={() => setPendingPartsModalSearch('')}
+                        style={{ position: 'absolute', right: '10px', top: '50%', transform: 'translateY(-50%)', background: 'none', border: 'none', color: 'var(--text-tertiary)', cursor: 'pointer' }}
+                      >
+                        <X size={14} />
+                      </button>
+                    )}
+                  </div>
+
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '11px', fontWeight: 700, flexWrap: 'wrap' }}>
+                    <span style={{ padding: '4px 8px', borderRadius: '4px', backgroundColor: 'var(--bg-surface)', border: '1px solid var(--border-color)' }}>
+                      📦 Boxes: <b style={{ color: 'var(--primary)' }}>{allPendingBoxes.length}</b>
+                    </span>
+                    <span style={{ padding: '4px 8px', borderRadius: '4px', backgroundColor: 'var(--bg-surface)', border: '1px solid var(--border-color)' }}>
+                      📑 Part Lines: <b style={{ color: 'var(--primary)' }}>{filteredPendingBoxParts.length}</b>
+                    </span>
+                    <span style={{ padding: '4px 8px', borderRadius: '4px', backgroundColor: 'var(--bg-surface)', border: '1px solid var(--border-color)' }}>
+                      🔢 Total Qty: <b style={{ color: 'var(--success)' }}>{filteredPendingBoxParts.reduce((sum, p) => sum + (p.qty || 0), 0)}</b>
+                    </span>
+                  </div>
+                </div>
+
+                {/* Table Container */}
+                <div style={{ flex: 1, overflow: 'auto', maxHeight: 'calc(85vh - 160px)' }}>
+                  <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '12px' }}>
+                    <thead style={{ position: 'sticky', top: 0, zIndex: 10, backgroundColor: 'var(--bg-surface)', borderBottom: '2px solid var(--border-color)' }}>
+                      <tr style={{ color: 'var(--text-secondary)', fontSize: '10px', fontWeight: 900, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+                        <th style={{ padding: '10px 12px', width: '40px' }}>#</th>
+                        <th style={{ padding: '10px 12px' }}>Part Number</th>
+                        <th style={{ padding: '10px 12px' }}>Description</th>
+                        <th style={{ padding: '10px 12px', textAlign: 'center', width: '60px' }}>Qty</th>
+                        <th style={{ padding: '10px 12px' }}>Bin Location</th>
+                        <th style={{ padding: '10px 12px' }}>Box / Carton ID</th>
+                        <th style={{ padding: '10px 12px' }}>Invoice No</th>
+                        <th style={{ padding: '10px 12px' }}>Urgent / Vehicle</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredPendingBoxParts.length === 0 ? (
+                        <tr>
+                          <td colSpan={8} style={{ textAlign: 'center', padding: '36px', color: 'var(--text-secondary)' }}>
+                            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px' }}>
+                              <Package size={32} color="var(--text-tertiary)" />
+                              <div style={{ fontWeight: 700, fontSize: '13px' }}>
+                                {pendingPartsModalSearch ? 'No parts match your search' : 'No pending box parts found'}
+                              </div>
+                            </div>
+                          </td>
+                        </tr>
+                      ) : (
+                        filteredPendingBoxParts.map((p, idx) => {
+                          const boxId = getBoxId(p);
+                          const hasValidBin = p.binLocation && p.binLocation !== 'N/A' && p.binLocation !== '-';
+                          const isEven = idx % 2 === 0;
+
+                          return (
+                            <tr 
+                              key={`${p.partNumber}-${boxId}-${idx}`} 
+                              style={{ 
+                                backgroundColor: isEven ? 'var(--bg-surface)' : 'var(--bg-card)', 
+                                borderBottom: '1px solid var(--border-subtle)'
+                              }}
+                            >
+                              <td style={{ padding: '9px 12px', color: 'var(--text-tertiary)', fontWeight: 700 }}>
+                                {idx + 1}
+                              </td>
+                              <td style={{ padding: '9px 12px', fontWeight: 900, color: 'var(--text-primary)', whiteSpace: 'nowrap' }}>
+                                {p.partNumber}
+                              </td>
+                              <td style={{ padding: '9px 12px', color: 'var(--text-secondary)', maxWidth: '260px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={p.description}>
+                                {p.description || '-'}
+                              </td>
+                              <td style={{ padding: '9px 12px', textAlign: 'center' }}>
+                                <span style={{ fontWeight: 900, fontSize: '11px', color: 'var(--primary)', backgroundColor: 'rgba(0,122,255,0.1)', padding: '2px 8px', borderRadius: '4px' }}>
+                                  {p.qty || 0}
+                                </span>
+                              </td>
+                              <td style={{ padding: '9px 12px', whiteSpace: 'nowrap' }}>
+                                {hasValidBin ? (
+                                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '3px', color: 'var(--success)', fontWeight: 800, fontSize: '11px', backgroundColor: 'rgba(52,199,89,0.12)', padding: '2px 6px', borderRadius: '4px' }}>
+                                    <MapPin size={10} /> {p.binLocation}
+                                  </span>
+                                ) : (
+                                  <span style={{ color: 'var(--text-tertiary)', fontSize: '11px', fontWeight: 700 }}>N/A</span>
+                                )}
+                              </td>
+                              <td style={{ padding: '9px 12px', whiteSpace: 'nowrap' }}>
+                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontWeight: 700, color: 'var(--text-primary)', backgroundColor: 'var(--bg-surface)', border: '1px solid var(--border-color)', padding: '2px 6px', borderRadius: '4px', fontSize: '11px' }}>
+                                  <Box size={11} color="var(--text-tertiary)" /> {boxId}
+                                </span>
+                              </td>
+                              <td style={{ padding: '9px 12px', color: 'var(--text-secondary)', fontSize: '11px', whiteSpace: 'nowrap' }}>
+                                {p.invoiceNumber || '-'}
+                              </td>
+                              <td style={{ padding: '9px 12px', whiteSpace: 'nowrap' }}>
+                                {p.isUrgent && (p.urgentDetails || []).length > 0 ? (
+                                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', color: '#ff9500', fontWeight: 800, fontSize: '10px', backgroundColor: 'rgba(255,149,0,0.12)', padding: '2px 6px', borderRadius: '4px' }}>
+                                    <Car size={10} /> {p.urgentDetails[0].vehicleNo}
+                                  </span>
+                                ) : (
+                                  <span style={{ color: 'var(--text-tertiary)', fontSize: '11px' }}>-</span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Modal Footer */}
+                <div style={{ padding: '10px 20px', backgroundColor: 'var(--bg-surface)', borderTop: '1px solid var(--border-color)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '11px', color: 'var(--text-secondary)' }}>
+                  <div>
+                    Tip: Search any part number, box ID, or description to instantly locate which carton it is packed in.
+                  </div>
+                  <button 
+                    onClick={() => setShowPendingPartsModal(false)}
+                    className="btn btn-xs"
+                    style={{ padding: '6px 16px', fontWeight: 700 }}
+                  >
+                    Close
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
 
 
           <div style={{ flexShrink: 0, display: 'flex', flexDirection: 'column', gap: '8px', marginBottom: '8px' }}>
@@ -1140,10 +1373,38 @@ const App = () => {
               </div>
             )}
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                 <h3 className="text-[10px] font-bold text-muted uppercase tracking-wider">
                   {auditMode === 'box' ? `Pending (${allPendingBoxes.length})` : `Checklist (${pendingPartsToAudit.filter(p => !scannedParts.includes(getPartKey(p.partNumber, getBoxId(p)))).length})`}
                 </h3>
+
+                {auditMode === 'box' && allPendingBoxes.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowPendingPartsModal(true);
+                      setPendingPartsModalSearch('');
+                    }}
+                    className="btn btn-xs animate-fade-in"
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '5px',
+                      backgroundColor: 'rgba(0, 122, 255, 0.12)',
+                      color: 'var(--primary)',
+                      border: '1px solid var(--primary)',
+                      borderRadius: '6px',
+                      padding: '3px 9px',
+                      fontSize: '11px',
+                      fontWeight: 800,
+                      cursor: 'pointer'
+                    }}
+                    title="View all parts inside pending boxes as an Excel list"
+                  >
+                    <FileSpreadsheet size={13} />
+                    <span>Pending Parts List ({allPendingBoxParts.length})</span>
+                  </button>
+                )}
                 {auditMode === 'part' && searchQuery && visiblePendingParts.length > 1 && (
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                     <label style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '10px', fontWeight: 800, cursor: 'pointer', color: 'var(--text-secondary)' }}>
