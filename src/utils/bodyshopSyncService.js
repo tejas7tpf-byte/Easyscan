@@ -200,7 +200,7 @@ export const fetchBodyshopLiveData = async (locationName = 'Vastral') => {
     // 3. Fetch Jobcards for Urgent Vehicle tracking (unreceived PNA parts)
     const { data: jcData } = await supabase
       .from('jobcards')
-      .select('part_number, vehicle_no, model, part_qty, remarks, status, receive_date, issue_date, location')
+      .select('part_number, vehicle_no, model, remarks, status, receive_date, issue_date, location')
       .limit(10000);
 
     const filteredJc = (jcData || []).filter(filterByLoc);
@@ -221,10 +221,7 @@ export const fetchBodyshopLiveData = async (locationName = 'Vastral') => {
       const model = String(row.model || '').trim();
 
       let partQty = 1;
-      if (row.part_qty !== undefined && row.part_qty !== null && row.part_qty !== '') {
-        const val = Number(row.part_qty);
-        if (!isNaN(val) && val > 0) partQty = val;
-      } else if (row.remarks) {
+      if (row.remarks) {
         const m = String(row.remarks).match(/Qty:\s*([0-9]+)/i);
         if (m && m[1]) {
           const parsed = parseInt(m[1], 10);
